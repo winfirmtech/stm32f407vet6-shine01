@@ -5,7 +5,7 @@
  *    PD8  START         PD9  SERVO_ALARM   PD10 SERVO_READY   PD11 IN_POSITION
  *    PD12 PRINT_DONE    PD13 CLAMP_OK      PD14 SAFETY_OK     PD15 MARK_SENSOR
  *    (PC8~PC12, PD2 는 보드의 SD카드(SDIO) 자리라 쓰지 않는다)
- *  출력 (POSITIVE 방식: High = 켜짐. 켜질 때 모두 Low(꺼짐)로 정한 뒤 출력으로 바꾼다. 켜는 명령은 아직 없다)
+ *  출력 (POSITIVE 방식: High = 켜짐. 켜질 때 모두 Low(꺼짐)로 정한 뒤 출력으로 바꾼다. 켜는 것은 지금 출력 점검뿐: machine.c)
  *    리셋 중에는 핀이 떠 있으므로 회로에 풀다운 저항(10k)을 둔다
  *    PE0, PE1, PE4, PE5, PE7, PE8 에 모음 (장비 신호 PE0~PE1, 서보 신호 PE4, PE5, PE7, PE8. PE2, PE3, PE6, PE9~PE12 는 보드의 다른 곳에서 씀):
  *    PE0  CLAMP   PE1  PRINT_START   PE4  DIR   PE5  PULSE (TIM9_CH1, AF3)   PE7  ALARM_RESET   PE8  SERVO_ON
@@ -31,5 +31,8 @@ void BoardIo_Init(void);
 uint16_t BoardIo_Inputs(void);   /* HMI 입력 상태 워드 */
 uint16_t BoardIo_Outputs(void);  /* HMI 출력 상태 워드 */
 int32_t BoardIo_Encoder(void);    /* 엔코더 위치 (펄스, 4체배). 켜질 때 0 */
+/* 출력 점검: HMI 출력 상태 워드의 비트 하나만 켠다 (0 이나 보드에 없는 비트, 두 개 이상이면 모두 끔).
+   펄스(bit 0)는 TIM9_CH1 로 1 kHz 시험 펄스 */
+void BoardIo_TestOutput(uint16_t bits);
 
 #endif

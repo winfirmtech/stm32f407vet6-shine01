@@ -5,9 +5,13 @@
  *    - 설정 적용(9): 값을 검사해 맞으면 보관하고 적용된 설정 번호(0x000F)를 낸다. 틀리면 그 주소(0x0012)
  *    - 수량 복원(8), 현재/전체 수량·개당 시간 지우기(2, 3, 4)
  *    - 시작 정보(0x0013): 수량 복원 필요 bit0, 설정 필요 bit1
+ *    - 출력 점검(0x010A 켤 출력 비트, 0x010B 누름 유지 카운터): 준비 안 됨이나 수동일 때만, 카운터가 0.3초 안에 바뀌는 동안만
+ *      그 출력 하나를 켠다. 끊기면 끈다
  *  아직 하지 않는 것: 해제(1), 자동(5), 수동(6), 원점(7) → 결과 1 (지금은 안 됨). 장비 상태는 준비 안 됨(0)
  */
 #include "machine.h"
+#include "board_io.h"
+#include "main.h"
 
 /* 상태 (보드 → HMI) */
 #define R_STATE           0x0002U
@@ -60,12 +64,20 @@
 #define RESULT_UNKNOWN     3U
 
 #define STATE_NOT_READY    0U
+#define STATE_MANUAL       7U
+
+#define R_OUT_TEST         0x010AU
+#define R_OUT_TEST_HOLD    0x010BU
+#define OUT_TEST_HOLD_MS   300U
 
 static uint16_t config[CONFIG_END - R_CONFIG_NO];   /* 적용된 설정 (나중에 인쇄 동작이 읽는다) */
 static uint32_t countNow, countTotal;
 static uint16_t secPerEa, appliedNo, result, badAddress, doneSeq;
 static uint16_t lastSeq, pendingSeq;
 static uint8_t needCounter = 1U, needConfig = 1U;
+static uint16_t lastTestHold;
+static uint32_t testAt;
+static uint8_t testSeen;
 
 static int32_t Get32(const uint16_t *regs, uint16_t a) { return (int32_t)(((uint32_t)regs[a] << 16) | regs[a + 1U]); }
 static void Put32(uint16_t *regs, uint16_t a, uint32_t v) { regs[a] = (uint16_t)(v >> 16); regs[a + 1U] = (uint16_t)v; }
@@ -145,6 +157,19 @@ void Machine_Process(uint16_t *regs)
   }
 
   regs[R_STATE] = STATE_NOT_READY;
+
+  /* 출력 점검: HMI 가 누름 유지 카운터를 계속 바꾸는 동안만 켠다 */
+  uint32_t now = HAL_GetTick();
+  if (regs[R_OUT_TEST_HOLD] != lastTestHold)
+  {
+    lastTestHold = regs[R_OUT_TEST_HOLD];
+    testAt = now;
+    testSeen = 1U;
+  }
+  uint8_t alive = testSeen && (now - testAt) < OUT_TEST_HOLD_MS;
+  uint8_t allowed = regs[R_STATE] == STATE_NOT_READY || regs[R_STATE] == STATE_MANUAL;
+  BoardIo_TestOutput(alive && allowed ? regs[R_OUT_TEST] : 0U);
+
   regs[R_PRINT_STEP] = 0U;
   regs[R_ALARM] = 0U;
   Put32(regs, R_COUNT_NOW, countNow);
