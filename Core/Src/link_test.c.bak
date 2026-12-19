@@ -1,0 +1,175 @@
+/* 통신 첫 시험용 에코
+ *  - RS232 (USART1), RS485 (USART2): 115200 8N1, 받은 프레임을 그대로 돌려보낸다
+ *  - TCP: 포트 7 에 접속해 보낸 데이터를 그대로 돌려보낸다
+ *  - LED1: 0.5초마다 깜박임(동작 중), LED2: 시리얼 수신마다 바뀜, LED3: 이더넷 링크
+ */
+#include "link_test.h"
+#include "main.h"
+#include "usart.h"
+#include "lwip.h"
+#include "lwip/tcp.h"
+#include <string.h>
+
+#define FRAME_MAX       256U  /* Modbus RTU 한 프레임 최대 길이 */
+#define REPLY_DELAY_MS  2U    /* 115200 에서 3.5 문자(0.3ms)보다 길게, 상대가 수신으로 바뀔 시간 */
+#define TCP_ECHO_PORT   7U
+
+typedef struct
+{
+  UART_HandleTypeDef *uart;
+  GPIO_TypeDef *dePort;         /* RS232 는 NULL */
+  uint16_t dePin;
+  volatile uint16_t rxLen;      /* 0 이면 받은 프레임 없음 */
+  volatile uint32_t rxTick;
+  uint8_t rx[FRAME_MAX];
+  uint8_t tx[FRAME_MAX];
+} SerialLink;
+
+static SerialLink rs232 = { .uart = &huart1 };
+static SerialLink rs485 = { .uart = &huart2, .dePort = RS485_DE_GPIO_Port, .dePin = RS485_DE_Pin };
+
+extern struct netif gnetif;
+
+static SerialLink *FindLink(const UART_HandleTypeDef *uart)
+{
+  return (uart == rs232.uart) ? &rs232 : (uart == rs485.uart) ? &rs485 : NULL;
+}
+
+/* 프레임 끝(IDLE) 또는 버퍼가 다 찼을 때 (인터럽트) */
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
+{
+  SerialLink *s = FindLink(huart);
+  if (s != NULL)
+  {
+    s->rxTick = HAL_GetTick();
+    s->rxLen = Size;
+  }
+}
+
+/* 마지막 정지 비트까지 나간 뒤 호출된다 (인터럽트) */
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
+{
+  SerialLink *s = FindLink(huart);
+  if (s != NULL && s->dePort != NULL)
+  {
+    HAL_GPIO_WritePin(s->dePort, s->dePin, GPIO_PIN_RESET);
+  }
+}
+
+static void SerialProcess(SerialLink *s)
+{
+  if (s->uart->gState != HAL_UART_STATE_READY)
+  {
+    return; /* 보내는 중 */
+  }
+
+  /* 수신이 멈춰 있고 처리할 프레임도 없으면 다시 시작한다 (처음, 응답 뒤, 수신 오류 뒤).
+     RxState 를 rxLen 보다 먼저 읽어야 그 사이에 끝난 프레임을 잃지 않는다 */
+  if (s->uart->RxState == HAL_UART_STATE_READY && s->rxLen == 0U)
+  {
+    if (HAL_UARTEx_ReceiveToIdle_DMA(s->uart, s->rx, FRAME_MAX) == HAL_OK)
+    {
+      __HAL_DMA_DISABLE_IT(s->uart->hdmarx, DMA_IT_HT); /* 절반 수신 알림은 쓰지 않는다 */
+    }
+    return;
+  }
+
+  uint16_t len = s->rxLen;
+  if (len == 0U || (HAL_GetTick() - s->rxTick) < REPLY_DELAY_MS)
+  {
+    return;
+  }
+
+  memcpy(s->tx, s->rx, len);
+  s->rxLen = 0U;
+  HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
+
+  if (s->dePort != NULL)
+  {
+    HAL_GPIO_WritePin(s->dePort, s->dePin, GPIO_PIN_SET);
+  }
+  if (HAL_UART_Transmit_IT(s->uart, s->tx, len) != HAL_OK && s->dePort != NULL)
+  {
+    HAL_GPIO_WritePin(s->dePort, s->dePin, GPIO_PIN_RESET);
+  }
+}
+
+static err_t EchoRecv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
+{
+  LWIP_UNUSED_ARG(arg);
+  LWIP_UNUSED_ARG(err);
+
+  if (p == NULL) /* 상대가 연결을 닫음 */
+  {
+    if (tcp_close(pcb) != ERR_OK)
+    {
+      tcp_abort(pcb);
+      return ERR_ABRT;
+    }
+    return ERR_OK;
+  }
+
+  if (tcp_sndbuf(pcb) < p->tot_len)
+  {
+    return ERR_MEM; /* 보낼 자리가 없으면 lwIP 가 나중에 다시 넘겨준다 */
+  }
+
+  for (struct pbuf *q = p; q != NULL; q = q->next)
+  {
+    if (tcp_write(pcb, q->payload, q->len, TCP_WRITE_FLAG_COPY) != ERR_OK)
+    {
+      if (q == p)
+      {
+        return ERR_MEM; /* 아직 아무것도 안 보냈으므로 다시 받아도 된다 */
+      }
+      pbuf_free(p);
+      tcp_abort(pcb);
+      return ERR_ABRT;
+    }
+  }
+  tcp_recved(pcb, p->tot_len);
+  pbuf_free(p);
+  tcp_output(pcb);
+  return ERR_OK;
+}
+
+static err_t EchoAccept(void *arg, struct tcp_pcb *pcb, err_t err)
+{
+  LWIP_UNUSED_ARG(arg);
+  if (err != ERR_OK || pcb == NULL)
+  {
+    return ERR_VAL;
+  }
+  tcp_recv(pcb, EchoRecv);
+  return ERR_OK;
+}
+
+void LinkTest_Init(void)
+{
+  struct tcp_pcb *pcb = tcp_new();
+  if (pcb == NULL || tcp_bind(pcb, IP_ADDR_ANY, TCP_ECHO_PORT) != ERR_OK)
+  {
+    Error_Handler();
+  }
+  pcb = tcp_listen(pcb);
+  if (pcb == NULL)
+  {
+    Error_Handler();
+  }
+  tcp_accept(pcb, EchoAccept);
+}
+
+void LinkTest_Process(void)
+{
+  static uint32_t blinkTick;
+
+  SerialProcess(&rs232);
+  SerialProcess(&rs485);
+
+  if (HAL_GetTick() - blinkTick >= 500U)
+  {
+    blinkTick = HAL_GetTick();
+    HAL_GPIO_TogglePin(LED1_GPIO_Port, LED1_Pin);
+  }
+  HAL_GPIO_WritePin(LED3_GPIO_Port, LED3_Pin, netif_is_link_up(&gnetif) ? GPIO_PIN_RESET : GPIO_PIN_SET);
+}

@@ -1,0 +1,8 @@
+/* 통신 첫 시험용: RS232, RS485, TCP 에코. Modbus 슬레이브를 넣을 때 이 파일 두 개를 지우면 된다 */
+#ifndef LINK_TEST_H
+#define LINK_TEST_H
+
+void LinkTest_Init(void);     /* MX_LWIP_Init() 다음에 한 번 */
+void LinkTest_Process(void);  /* while(1) 에서 계속 */
+
+#endif
