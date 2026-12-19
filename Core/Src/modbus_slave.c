@@ -18,6 +18,11 @@
 #define REG_OUTPUTS       0x0008U   /* 출력 상태 */
 #define REG_ENCODER       0x0024U   /* 엔코더 위치: 0x24 상위, 0x25 하위 */
 #define STATUS_END        0x0030U   /* 상태 영역 0x0000~0x002F: 보드가 채운다 */
+#define REG_FW_VERSION    0x0014U   /* 펌웨어 버전: 0x0100 = 1.00 */
+#define REG_RESET_CAUSE   0x0015U   /* 마지막 리셋 이유 비트 (modbus_slave.h) */
+#define REG_UPTIME        0x0016U   /* 켜진 뒤 시간(초): 0x16 상위, 0x17 하위 */
+#define REG_COMM_COUNTS   0x0018U   /* RS232 정상·오류, RS485 정상·오류, TCP 정상·오류 (0x18~0x1D) */
+#define FW_VERSION        0x0100U
 #define IO_MS             10U
 #define MAP_VERSION       1U
 #define HEARTBEAT_MS      100U
@@ -169,6 +174,8 @@ typedef struct
   uint16_t dePin;
   volatile uint16_t rxLen;      /* 0 이면 받은 프레임 없음 */
   volatile uint32_t rxTick;
+  uint16_t okCount;             /* 답한 요청 수 (65535 다음은 0) */
+  uint16_t errCount;            /* 짧거나 CRC 가 틀린 프레임, 수신 오류 */
   uint8_t rx[FRAME_MAX];
   uint8_t tx[FRAME_MAX];
 } SerialLink;
@@ -201,6 +208,13 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
     s->rxTick = HAL_GetTick();
     s->rxLen = Size;
   }
+}
+
+/* 수신 오류(잡음, 프레이밍, 넘침): 세고 다시 받는다 (인터럽트) */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  SerialLink *s = FindLink(huart);
+  if (s != NULL) s->errCount++;
 }
 
 /* 마지막 정지 비트까지 나간 뒤 호출된다 (인터럽트) */
@@ -240,8 +254,13 @@ static void SerialProcess(SerialLink *s)
   /* 국번 + PDU + CRC. 다른 국번이나 CRC 가 틀린 프레임은 답하지 않는다 */
   uint16_t out = 0U;
   uint8_t id = s->rx[0];
-  if (len >= 4U && (id == SLAVE_ID || id == 0U) && Crc16(s->rx, len) == 0U)
+  if (len < 4U || ((id == SLAVE_ID || id == 0U) && Crc16(s->rx, len) != 0U))
   {
+    s->errCount++;               /* 다른 국번으로 가는 프레임은 오류가 아니다 (RS485 여러 대) */
+  }
+  else if (id == SLAVE_ID || id == 0U)
+  {
+    s->okCount++;
     uint16_t n = HandlePdu(&s->rx[1], (uint16_t)(len - 3U), &s->tx[1]);
     HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
     if (id == SLAVE_ID && n > 0U)  /* 0(전체 방송)은 답하지 않는다 */
@@ -279,6 +298,7 @@ typedef struct
 } TcpConn;
 
 static TcpConn conns[TCP_CONN_MAX];
+static uint16_t tcpOk, tcpErr;
 
 static void TcpClose(TcpConn *c, struct tcp_pcb *pcb)
 {
@@ -298,12 +318,14 @@ static err_t TcpHandle(TcpConn *c)
     uint16_t length = Get16(&c->buf[4]);          /* 국번 + PDU 길이 */
     if (Get16(&c->buf[2]) != 0U || length < 2U || length > 254U)
     {
+      tcpErr++;
       return ERR_VAL;                             /* Modbus 가 아니다: 연결을 끊는다 */
     }
     uint16_t total = (uint16_t)(6U + length);
     if (c->len < total) break;                    /* 아직 다 오지 않았다 */
 
     uint16_t n = HandlePdu(&c->buf[7], (uint16_t)(length - 1U), &reply[7]);
+    tcpOk++;
     if (n > 0U)
     {
       memcpy(reply, c->buf, 4U);                  /* 거래 번호, 프로토콜 */
@@ -385,9 +407,41 @@ static err_t TcpAccept(void *arg, struct tcp_pcb *pcb, err_t err)
 
 /* ---- 시작과 주기 ---- */
 
+/* 마지막 리셋 이유 (RCC_CSR). 읽은 뒤 지워 다음 리셋을 새로 본다 */
+static uint16_t ReadResetCause(void)
+{
+  uint32_t csr = RCC->CSR;
+  uint16_t bits = 0U;
+  if (csr & RCC_CSR_PORRSTF)  bits |= 1U << 0;   /* 전원 켜짐 */
+  if (csr & RCC_CSR_PINRSTF)  bits |= 1U << 1;   /* 리셋 핀 (버튼, 디버거) */
+  if (csr & RCC_CSR_SFTRSTF)  bits |= 1U << 2;   /* 소프트웨어 */
+  if (csr & RCC_CSR_IWDGRSTF) bits |= 1U << 3;   /* 독립 워치독 */
+  if (csr & RCC_CSR_WWDGRSTF) bits |= 1U << 4;   /* 창 워치독 */
+  if (csr & RCC_CSR_LPWRRSTF) bits |= 1U << 5;   /* 저전력 */
+  if (csr & RCC_CSR_BORRSTF)  bits |= 1U << 6;   /* 저전압 */
+  RCC->CSR |= RCC_CSR_RMVF;
+  return bits;
+}
+
+/* 점검 값: 버전, 켜진 시간, 포트별 통신 수 */
+static void UpdateDiag(uint32_t now)
+{
+  uint32_t up = now / 1000U;
+  regs[REG_UPTIME] = (uint16_t)(up >> 16);
+  regs[REG_UPTIME + 1U] = (uint16_t)up;
+  regs[REG_COMM_COUNTS + 0U] = rs232.okCount;
+  regs[REG_COMM_COUNTS + 1U] = rs232.errCount;
+  regs[REG_COMM_COUNTS + 2U] = rs485.okCount;
+  regs[REG_COMM_COUNTS + 3U] = rs485.errCount;
+  regs[REG_COMM_COUNTS + 4U] = tcpOk;
+  regs[REG_COMM_COUNTS + 5U] = tcpErr;
+}
+
 void ModbusSlave_Init(void)
 {
   regs[REG_MAP_VERSION] = MAP_VERSION;
+  regs[REG_FW_VERSION] = FW_VERSION;
+  regs[REG_RESET_CAUSE] = ReadResetCause();
   BoardIo_Init();
   UpdateIo();
   SetCoil(COIL_LINK_LAMP, 0U);
@@ -423,6 +477,7 @@ void ModbusSlave_Process(void)
     ioTick = now;
     UpdateIo();
     Machine_Process(regs);
+    UpdateDiag(now);
   }
   if (now - blinkTick >= 500U)
   {
